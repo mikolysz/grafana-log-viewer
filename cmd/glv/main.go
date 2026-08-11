@@ -55,8 +55,9 @@ func orgFlag() cli.Flag {
 func timeFlags() []cli.Flag {
 	return []cli.Flag{
 		&cli.StringFlag{Name: "since", Value: "1h", Usage: "start of range: duration (30m, 2h, 3d) or RFC3339"},
-		&cli.StringFlag{Name: "until", Value: "now", Usage: "end of range: now, duration, or RFC3339"},
-		&cli.IntFlag{Name: "limit", Aliases: []string{"n"}, Value: 100, Usage: "max lines per query"},
+		&cli.StringFlag{Name: "until", Value: "now", Usage: "end of range: now, latest (anchor to the newest ingested line), duration, or RFC3339"},
+		&cli.IntFlag{Name: "limit", Aliases: []string{"n"}, Value: 100, Usage: "max lines per query (keeps the newest N in range)"},
+		&cli.StringFlag{Name: "grep", Aliases: []string{"g"}, Usage: "only lines matching this RE2 regex (filtered server-side via LogQL |~)"},
 		&cli.BoolFlag{Name: "timestamps", Aliases: []string{"t"}, Usage: "prefix each line with its UTC timestamp"},
 		&cli.BoolFlag{Name: "labels", Aliases: []string{"l"}, Usage: "prefix each line with its stream labels"},
 	}
@@ -80,13 +81,47 @@ func parseWhen(s string, now time.Time) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("cannot parse time %q (want duration like 30m/2h/3d, RFC3339, or now)", s)
 }
 
-func timeRange(cmd *cli.Command) (from, to time.Time, err error) {
+// runRange executes queries over the flag-given time range. `--until latest`
+// anchors the range to the newest line the queries can reach instead of the
+// wall clock (useful when the log source's clock is skewed or the stream has
+// gone quiet). When the range comes up empty, a stderr hint reports where
+// the newest matching line actually is, so an empty result is actionable
+// rather than a dead end.
+func runRange(ctx context.Context, c *client, cmd *cli.Command, orgID int64, queries []map[string]any) (entries []entry, from, to time.Time, err error) {
 	now := time.Now()
-	if from, err = parseWhen(cmd.String("since"), now); err != nil {
-		return
+	if cmd.String("until") == "latest" {
+		newest, err := newestIn(ctx, c, orgID, queries, now)
+		if err != nil {
+			return nil, from, to, err
+		}
+		if newest.IsZero() {
+			return nil, from, to, fmt.Errorf("no matching lines in the 30 days before now, nothing to anchor --until latest to")
+		}
+		to = newest.Add(time.Millisecond)
+		if from, err = parseWhen(cmd.String("since"), to); err != nil {
+			return nil, from, to, err
+		}
+	} else {
+		if from, err = parseWhen(cmd.String("since"), now); err != nil {
+			return nil, from, to, err
+		}
+		if to, err = parseWhen(cmd.String("until"), now); err != nil {
+			return nil, from, to, err
+		}
 	}
-	to, err = parseWhen(cmd.String("until"), now)
-	return
+	if entries, err = runQueries(ctx, c, orgID, queries, from, to); err != nil {
+		return nil, from, to, err
+	}
+	if len(entries) == 0 && cmd.String("until") != "latest" {
+		rng := from.UTC().Format(time.RFC3339) + ".." + to.UTC().Format(time.RFC3339)
+		if newest, err := newestIn(ctx, c, orgID, queries, now); err == nil && !newest.IsZero() {
+			fmt.Fprintf(os.Stderr, "glv: no lines in %s; newest matching line is at %s (try --until latest)\n",
+				rng, newest.UTC().Format(time.RFC3339))
+		} else if err == nil {
+			fmt.Fprintf(os.Stderr, "glv: no lines in %s, nor in the 30 days before now\n", rng)
+		}
+	}
+	return entries, from, to, nil
 }
 
 func parseVarOverrides(kvs []string) (map[string]string, error) {
@@ -228,10 +263,6 @@ func logsCmd() *cli.Command {
 			if err != nil {
 				return err
 			}
-			from, to, err := timeRange(cmd)
-			if err != nil {
-				return err
-			}
 			vars := dashVars(d, overrides)
 			panels := logsPanels(d.Panels)
 			if pf := strings.ToLower(cmd.String("panel")); pf != "" {
@@ -247,10 +278,18 @@ func logsCmd() *cli.Command {
 				return fmt.Errorf("no logs panels matched in dashboard %q (see `glv panels %q`)", d.Title, hit.UID)
 			}
 			total := 0
+			var from, to time.Time
 			for _, p := range panels {
-				entries, err := queryPanel(ctx, c, hit.orgID, p, vars, from, to, int64(cmd.Int("limit")))
+				queries, err := panelQueries(p, vars, int64(cmd.Int("limit")), cmd.String("grep"))
 				if err != nil {
 					return err
+				}
+				if len(queries) == 0 {
+					continue
+				}
+				var entries []entry
+				if entries, from, to, err = runRange(ctx, c, cmd, hit.orgID, queries); err != nil {
+					return fmt.Errorf("panel %q: %w", p.Title, err)
 				}
 				if len(panels) > 1 {
 					fmt.Printf("# panel: %s\n", p.Title)
@@ -284,20 +323,19 @@ func queryCmd() *cli.Command {
 			if expr == "" {
 				return fmt.Errorf("usage: glv query --org N --ds UID '<expr>'")
 			}
-			from, to, err := timeRange(cmd)
-			if err != nil {
-				return err
+			if grep := cmd.String("grep"); grep != "" {
+				expr += " |~ " + strconv.Quote(grep)
 			}
 			q := map[string]any{
 				"refId":         "A",
 				"expr":          expr,
 				"queryType":     "range",
 				"datasource":    map[string]any{"uid": cmd.String("ds")},
-				"maxLines":      cmd.Int("limit"),
+				"maxLines":      int64(cmd.Int("limit")),
 				"intervalMs":    60000,
 				"maxDataPoints": 1000,
 			}
-			entries, err := runQueries(ctx, c, int64(cmd.Int("org")), []map[string]any{q}, from, to)
+			entries, _, _, err := runRange(ctx, c, cmd, int64(cmd.Int("org")), []map[string]any{q})
 			if err != nil {
 				return err
 			}

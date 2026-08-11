@@ -57,11 +57,20 @@ org you belong to (narrow with `--org`).
 Useful `logs`/`query` flags:
 
 - `--since 30m|2h|3d|RFC3339` (default 1h), `--until` (default now)
-- `-n/--limit` max lines per query (default 100 — keep it small for agents)
+- `--until latest` anchors the range to the newest ingested line instead of
+  the wall clock — useful when the log source's clock is skewed or the
+  stream went quiet a while ago
+- `-g/--grep <regex>` keep only matching lines, filtered server-side (LogQL
+  `|~`), so you don't pull lines down just to discard them
+- `-n/--limit` max lines per query (default 100 — keep it small for agents);
+  when the range holds more, you get the newest N
 - `-t/--timestamps` prefix lines with UTC timestamps
 - `-l/--labels` prefix lines with stream labels
 - `--panel <substr>` pick one panel; `--var name=value` override a dashboard
   template variable (saved dashboard values are used otherwise)
+
+An empty result is never a dead end: if the range has no lines but older
+ones exist, glv says so on stderr with the newest available timestamp.
 
 ## Development
 

@@ -254,9 +254,11 @@ func resolveDS(raw any, vars map[string]string) (map[string]any, error) {
 	}
 }
 
-// queryPanel runs all visible targets of a logs panel through /api/ds/query
-// and returns the merged entries sorted by time.
-func queryPanel(ctx context.Context, c *client, orgID int64, p panel, vars map[string]string, from, to time.Time, limit int64) ([]entry, error) {
+// panelQueries builds the /api/ds/query payload entries for all visible
+// targets of a logs panel. grep, when non-empty, is appended to each
+// expression as a server-side LogQL regex line filter (`|~`), so filtering
+// happens in Loki instead of on pulled-down lines.
+func panelQueries(p panel, vars map[string]string, limit int64, grep string) ([]map[string]any, error) {
 	var queries []map[string]any
 	for _, t := range p.Targets {
 		if hide, _ := t["hide"].(bool); hide {
@@ -271,7 +273,11 @@ func queryPanel(ctx context.Context, c *client, orgID int64, p panel, vars map[s
 		}
 		q := maps.Clone(t)
 		if expr, ok := q["expr"].(string); ok {
-			q["expr"] = interp(expr, vars)
+			e := interp(expr, vars)
+			if grep != "" {
+				e += " |~ " + strconv.Quote(grep)
+			}
+			q["expr"] = e
 		}
 		q["refId"] = string(rune('A' + len(queries)))
 		q["datasource"] = ds
@@ -280,10 +286,25 @@ func queryPanel(ctx context.Context, c *client, orgID int64, p panel, vars map[s
 		q["maxDataPoints"] = 1000
 		queries = append(queries, q)
 	}
-	if len(queries) == 0 {
-		return nil, nil
+	return queries, nil
+}
+
+// newestIn returns the timestamp of the newest line the queries can reach in
+// the 30 days ending at ref (zero time if there is none). Loki serves
+// queries newest-first, so maxLines=1 is enough.
+func newestIn(ctx context.Context, c *client, orgID int64, queries []map[string]any, ref time.Time) (time.Time, error) {
+	probe := make([]map[string]any, len(queries))
+	for i, q := range queries {
+		p := maps.Clone(q)
+		p["maxLines"] = int64(1)
+		p["refId"] = string(rune('A' + i))
+		probe[i] = p
 	}
-	return runQueries(ctx, c, orgID, queries, from, to)
+	entries, err := runQueries(ctx, c, orgID, probe, ref.Add(-30*24*time.Hour), ref)
+	if err != nil || len(entries) == 0 {
+		return time.Time{}, err
+	}
+	return entries[len(entries)-1].ts, nil
 }
 
 func runQueries(ctx context.Context, c *client, orgID int64, queries []map[string]any, from, to time.Time) ([]entry, error) {

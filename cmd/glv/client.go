@@ -157,6 +157,12 @@ func (c *client) do(ctx context.Context, method string, orgID int64, path string
 		}
 		resp, err := c.hc.Do(req)
 		if err != nil {
+			// Go's TLS verification on macOS asks the Security framework to
+			// evaluate the certificate chain; sandboxes that block keychain
+			// access make it fail with an opaque OSStatus code.
+			if strings.Contains(err.Error(), "OSStatus") {
+				return fmt.Errorf("%w (macOS refused TLS certificate evaluation — sandboxes often block keychain access; run glv outside the sandbox)", err)
+			}
 			return err
 		}
 		data, err := io.ReadAll(resp.Body)

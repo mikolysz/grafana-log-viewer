@@ -9,10 +9,27 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+// dataStartMs is the timestamp of the fake server's oldest log line;
+// /api/ds/query requests whose range ends before it return no frames, which
+// lets tests exercise the empty-range paths.
+const dataStartMs = 1700000000000
+
+type dsQuery struct {
+	Expr     string
+	MaxLines int64
+	From, To int64 // ms
+}
+
+// fakeState records every /api/ds/query the server received.
+type fakeState struct {
+	dsQueries []dsQuery
+}
 
 // fakeGrafana serves the subset of the Grafana HTTP API glv uses, with the
 // response shapes a real Grafana 13 instance returns. Requests without the
@@ -20,8 +37,9 @@ import (
 // missing/invalid session. Data: two orgs; org 2 has an "API Logs"
 // dashboard (Loki datasource, one logs panel with an $app template
 // variable) and a "Worker Logs" dashboard.
-func fakeGrafana(t *testing.T) *httptest.Server {
+func fakeGrafana(t *testing.T) (*httptest.Server, *fakeState) {
 	t.Helper()
+	state := &fakeState{}
 	mux := http.NewServeMux()
 	auth := func(h http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -64,12 +82,23 @@ func fakeGrafana(t *testing.T) *httptest.Server {
 	mux.HandleFunc("/api/ds/query", auth(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Queries []map[string]any `json:"queries"`
+			From    string           `json:"from"`
+			To      string           `json:"to"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("ds/query body: %v", err)
 		}
-		if expr := body.Queries[0]["expr"]; expr != `{app="api"}` {
-			t.Errorf("ds/query got expr %q, want interpolated {app=\"api\"}", expr)
+		from, _ := strconv.ParseInt(body.From, 10, 64)
+		to, _ := strconv.ParseInt(body.To, 10, 64)
+		for _, q := range body.Queries {
+			lines, _ := q["maxLines"].(float64)
+			state.dsQueries = append(state.dsQueries, dsQuery{
+				Expr: q["expr"].(string), MaxLines: int64(lines), From: from, To: to,
+			})
+		}
+		if to < dataStartMs {
+			fmt.Fprint(w, `{"results":{"A":{"frames":[]}}}`)
+			return
 		}
 		// A Loki logs dataframe: labels/Time/Line/tsNs/id columns, lines
 		// stored with their trailing newline.
@@ -92,32 +121,48 @@ func fakeGrafana(t *testing.T) *httptest.Server {
 	}))
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
+	return srv, state
+}
+
+// fakeSrv is fakeGrafana for tests that don't inspect recorded requests.
+func fakeSrv(t *testing.T) *httptest.Server {
+	srv, _ := fakeGrafana(t)
 	return srv
 }
 
-// runGLV runs the CLI in-process against the fake server and returns stdout.
-func runGLV(t *testing.T, srv *httptest.Server, args ...string) (string, error) {
+// runGLV runs the CLI in-process against the fake server and returns stdout
+// and stderr.
+func runGLV(t *testing.T, srv *httptest.Server, args ...string) (string, string, error) {
 	t.Helper()
 	t.Setenv("GRAFANA_URL", srv.URL)
 	t.Setenv("GRAFANA_SESSION", "good")
-	old := os.Stdout
-	r, w, err := os.Pipe()
+	oldOut, oldErr := os.Stdout, os.Stderr
+	outR, outW, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	os.Stdout = w
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout, os.Stderr = outW, errW
 	runErr := rootCmd().Run(context.Background(), append([]string{"glv"}, args...))
-	w.Close()
-	os.Stdout = old
-	out, err := io.ReadAll(r)
+	outW.Close()
+	errW.Close()
+	os.Stdout, os.Stderr = oldOut, oldErr
+	stdout, err := io.ReadAll(outR)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return string(out), runErr
+	stderr, err := io.ReadAll(errR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(stdout), string(stderr), runErr
 }
 
 func TestOrgs(t *testing.T) {
-	out, err := runGLV(t, fakeGrafana(t), "orgs")
+	out, _, err := runGLV(t, fakeSrv(t), "orgs")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +173,7 @@ func TestOrgs(t *testing.T) {
 }
 
 func TestLs(t *testing.T) {
-	out, err := runGLV(t, fakeGrafana(t), "ls")
+	out, _, err := runGLV(t, fakeSrv(t), "ls")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +184,7 @@ func TestLs(t *testing.T) {
 }
 
 func TestLogs(t *testing.T) {
-	srv := fakeGrafana(t)
+	srv, _ := fakeGrafana(t)
 	tests := []struct {
 		name string
 		args []string
@@ -154,7 +199,7 @@ func TestLogs(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			out, err := runGLV(t, srv, tt.args...)
+			out, _, err := runGLV(t, srv, tt.args...)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -166,7 +211,7 @@ func TestLogs(t *testing.T) {
 }
 
 func TestLogsErrors(t *testing.T) {
-	srv := fakeGrafana(t)
+	srv, _ := fakeGrafana(t)
 	tests := []struct {
 		name    string
 		args    []string
@@ -178,7 +223,7 @@ func TestLogsErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := runGLV(t, srv, tt.args...)
+			_, _, err := runGLV(t, srv, tt.args...)
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Errorf("got error %v, want one containing %q", err, tt.wantErr)
 			}
@@ -187,7 +232,7 @@ func TestLogsErrors(t *testing.T) {
 }
 
 func TestPanels(t *testing.T) {
-	out, err := runGLV(t, fakeGrafana(t), "panels", "api logs")
+	out, _, err := runGLV(t, fakeSrv(t), "panels", "api logs")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,7 +243,7 @@ func TestPanels(t *testing.T) {
 }
 
 func TestVarOverride(t *testing.T) {
-	out, err := runGLV(t, fakeGrafana(t), "panels", "--var", "app=worker", "api logs")
+	out, _, err := runGLV(t, fakeSrv(t), "panels", "--var", "app=worker", "api logs")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +253,7 @@ func TestVarOverride(t *testing.T) {
 }
 
 func TestQuery(t *testing.T) {
-	out, err := runGLV(t, fakeGrafana(t), "query", "--org", "2", "--ds", "loki-main", `{app="api"}`)
+	out, _, err := runGLV(t, fakeSrv(t), "query", "--org", "2", "--ds", "loki-main", `{app="api"}`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +266,7 @@ func TestQuery(t *testing.T) {
 // with 401 (and only that — permission errors are 403), and do() retries the
 // same request with the next cookie candidate.
 func TestRetryOn401(t *testing.T) {
-	srv := fakeGrafana(t)
+	srv, _ := fakeGrafana(t)
 	candidates := []string{"stale1", "stale2", "good"}
 	c := &client{base: srv.URL, hc: srv.Client(), nextSession: func() (string, error) {
 		if len(candidates) == 0 {
@@ -241,7 +286,7 @@ func TestRetryOn401(t *testing.T) {
 }
 
 func TestAllCandidatesRejected(t *testing.T) {
-	srv := fakeGrafana(t)
+	srv, _ := fakeGrafana(t)
 	c := &client{base: srv.URL, hc: srv.Client(), nextSession: func() (string, error) {
 		return "", fmt.Errorf("out of cookies")
 	}}
@@ -251,7 +296,7 @@ func TestAllCandidatesRejected(t *testing.T) {
 }
 
 func TestExplicitSessionRejected(t *testing.T) {
-	srv := fakeGrafana(t)
+	srv, _ := fakeGrafana(t)
 	t.Setenv("GRAFANA_URL", srv.URL)
 	t.Setenv("GRAFANA_SESSION", "stale")
 	err := rootCmd().Run(context.Background(), []string{"glv", "orgs"})
@@ -275,7 +320,7 @@ func TestSetURLAndConfig(t *testing.T) {
 		t.Fatalf("bad url: got %v", err)
 	}
 
-	srv := fakeGrafana(t)
+	srv, _ := fakeGrafana(t)
 	if err := rootCmd().Run(context.Background(), []string{"glv", "set-url", srv.URL + "/"}); err != nil {
 		t.Fatal(err)
 	}
@@ -383,6 +428,59 @@ func TestResolveDS(t *testing.T) {
 				t.Errorf("uid = %v, want %q", ds["uid"], tt.wantUID)
 			}
 		})
+	}
+}
+
+// TestGrep checks that --grep becomes a server-side LogQL line filter rather
+// than local post-filtering.
+func TestGrep(t *testing.T) {
+	srv, state := fakeGrafana(t)
+	_, _, err := runGLV(t, srv, "logs", "-g", "failed", "api logs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{app="api"} |~ "failed"`
+	if got := state.dsQueries[0].Expr; got != want {
+		t.Errorf("server saw expr %q, want %q", got, want)
+	}
+}
+
+// TestUntilLatest checks that --until latest anchors the range to the newest
+// ingested line (found by a maxLines=1 probe) instead of the wall clock.
+func TestUntilLatest(t *testing.T) {
+	srv, state := fakeGrafana(t)
+	_, _, err := runGLV(t, srv, "logs", "--until", "latest", "--since", "30m", "api logs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.dsQueries) != 2 {
+		t.Fatalf("got %d ds queries, want probe + real", len(state.dsQueries))
+	}
+	probe, real := state.dsQueries[0], state.dsQueries[1]
+	if probe.MaxLines != 1 {
+		t.Errorf("probe maxLines = %d, want 1", probe.MaxLines)
+	}
+	wantTo := int64(1700000001000 + 1) // newest line + 1ms
+	if real.To != wantTo || real.From != wantTo-30*60*1000 {
+		t.Errorf("real query range %d..%d, want %d..%d", real.From, real.To, wantTo-30*60*1000, wantTo)
+	}
+}
+
+// TestEmptyRangeHint checks the stderr hint when the requested range has no
+// lines but older ones exist (the skewed-clock trap).
+func TestEmptyRangeHint(t *testing.T) {
+	srv, _ := fakeGrafana(t)
+	out, stderr, err := runGLV(t, srv,
+		"logs", "--since", "2001-01-01T00:00:00Z", "--until", "2001-01-02T00:00:00Z", "api logs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "" {
+		t.Errorf("stdout = %q, want empty", out)
+	}
+	want := "newest matching line is at 2023-11-14T22:13:21Z (try --until latest)"
+	if !strings.Contains(stderr, want) {
+		t.Errorf("stderr %q missing %q", stderr, want)
 	}
 }
 

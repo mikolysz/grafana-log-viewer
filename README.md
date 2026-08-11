@@ -11,10 +11,16 @@ go build -o glv .
 export GRAFANA_URL=https://grafana.example.com
 ```
 
-Auth is the `grafana_session` cookie, read straight from Safari's cookie
-store — being logged in to Grafana in Safari is all it takes. Set
-`GRAFANA_SESSION` to a cookie value to override (e.g. on machines without
-Safari).
+Auth is the `grafana_session` cookie, read straight from your browser's
+cookie store ([kooky](https://github.com/browserutils/kooky): Safari,
+Firefox, Chrome, Edge, …) — being logged in to Grafana in your browser is
+all it takes. Grafana rotates session tokens every ~10 minutes, so glv
+re-reads the store on every run rather than caching a value. Safari and
+Firefox are tried before Chromium-family browsers, whose cookie values are
+encrypted with an OS-keystore key (reading it may pop a one-time
+Keychain/keyring prompt). Set `GRAFANA_SESSION` to a cookie value to
+bypass browser stores entirely — note it goes stale within ~20 minutes of
+active browsing due to token rotation.
 
 ## Usage
 

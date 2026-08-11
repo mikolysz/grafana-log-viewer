@@ -11,20 +11,20 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/browserutils/kooky"
+	_ "github.com/browserutils/kooky/browser/all" // register cookie store finders
 	"github.com/urfave/cli/v3"
 )
 
@@ -50,7 +50,7 @@ type client struct {
 	hc      *http.Client
 }
 
-func newClient() (*client, error) {
+func newClient(ctx context.Context) (*client, error) {
 	base := os.Getenv("GRAFANA_URL")
 	if base == "" {
 		return nil, fmt.Errorf("GRAFANA_URL must be set")
@@ -62,8 +62,8 @@ func newClient() (*client, error) {
 		if err != nil {
 			return nil, fmt.Errorf("bad GRAFANA_URL: %w", err)
 		}
-		if session, err = sessionFromSafari(u.Hostname()); err != nil {
-			return nil, fmt.Errorf("GRAFANA_SESSION is unset and reading Safari cookies failed: %w", err)
+		if session, err = sessionFromBrowsers(ctx, u.Hostname()); err != nil {
+			return nil, err
 		}
 	}
 	return &client{base: base, session: session, hc: &http.Client{Timeout: 60 * time.Second}}, nil
@@ -102,7 +102,7 @@ func (c *client) do(ctx context.Context, method string, orgID int64, path string
 		return err
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
-		return fmt.Errorf("unauthorized: the Grafana session is expired or invalid; log in to Grafana in Safari again, or set GRAFANA_SESSION to a fresh grafana_session cookie")
+		return fmt.Errorf("unauthorized: the Grafana session is expired or invalid; log in to Grafana in your browser again, or set GRAFANA_SESSION to a fresh grafana_session cookie")
 	}
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("%s %s: HTTP %d: %s", method, path, resp.StatusCode, truncate(string(data), 300))
@@ -117,53 +117,52 @@ func truncate(s string, n int) string {
 	return s
 }
 
-// ---------- Safari cookie store ----------
+// ---------- browser cookie stores ----------
 
-// sessionFromSafari reads the grafana_session cookie for host straight from
-// Safari's cookie store, so a Grafana login in Safari is all the auth setup
-// needed. The Cookies.binarycookies format: "cook" magic, big-endian page
-// count and page sizes, then pages; within a page (little-endian) a cookie
-// count at offset 4 and record offsets from 8; each record has its size at
-// offset 0, four offsets (domain, name, path, value) at 16, and C-strings at
-// those offsets relative to the record start.
-func sessionFromSafari(host string) (string, error) {
-	path := filepath.Join(os.Getenv("HOME"), "Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
+// sessionFromBrowsers finds the grafana_session cookie for host in the
+// cookie store of whatever browser the user is logged in to Grafana with.
+// Stores whose values can be read without side effects (Safari, Firefox)
+// are tried before the Chromium family, whose cookie values are encrypted
+// with an OS-keystore key — reading it can pop a Keychain/keyring prompt.
+func sessionFromBrowsers(ctx context.Context, host string) (string, error) {
+	stores := kooky.FindAllCookieStores(ctx)
+	defer func() {
+		for _, st := range stores {
+			st.Close()
+		}
+	}()
+	prio := func(browser string) int {
+		switch browser {
+		case "safari":
+			return 0
+		case "firefox":
+			return 1
+		default:
+			return 2
+		}
 	}
-	if len(data) < 8 || string(data[:4]) != "cook" {
-		return "", fmt.Errorf("%s: not a binarycookies file", path)
-	}
-	be, le := binary.BigEndian, binary.LittleEndian
-	npages := int(be.Uint32(data[4:]))
-	pageOff := 8 + 4*npages
-	best := "" // most specific (longest) matching cookie domain wins
-	var value string
-	for i := 0; i < npages; i++ {
-		size := int(be.Uint32(data[8+4*i:]))
-		page := data[pageOff : pageOff+size]
-		pageOff += size
-		ncookies := int(le.Uint32(page[4:]))
-		for j := 0; j < ncookies; j++ {
-			rec := page[le.Uint32(page[8+4*j:]):]
-			cstr := func(off uint32) string {
-				b := rec[off:]
-				return string(b[:bytes.IndexByte(b, 0)])
-			}
-			if cstr(le.Uint32(rec[20:])) != "grafana_session" {
+	sort.SliceStable(stores, func(i, j int) bool { return prio(stores[i].Browser()) < prio(stores[j].Browser()) })
+	checked := map[string]bool{}
+	for _, st := range stores {
+		checked[st.Browser()] = true
+		// kooky applies filters in order, so the cheap name match runs
+		// before Valid, a value filter that forces value decryption.
+		for cookie, err := range st.TraverseCookies(kooky.Name("grafana_session"), kooky.Valid) {
+			if err != nil {
 				continue
 			}
-			domain := strings.TrimPrefix(cstr(le.Uint32(rec[16:])), ".")
-			if (host == domain || strings.HasSuffix(host, "."+domain)) && len(domain) > len(best) {
-				best, value = domain, cstr(le.Uint32(rec[28:]))
+			domain := strings.TrimPrefix(cookie.Domain, ".")
+			if host == domain || strings.HasSuffix(host, "."+domain) {
+				return cookie.Value, nil
 			}
 		}
 	}
-	if best == "" {
-		return "", fmt.Errorf("no grafana_session cookie for %s in Safari; log in to Grafana in Safari first", host)
+	browsers := make([]string, 0, len(checked))
+	for b := range checked {
+		browsers = append(browsers, b)
 	}
-	return value, nil
+	sort.Strings(browsers)
+	return "", fmt.Errorf("no grafana_session cookie for %s in any browser (checked: %s); log in to Grafana in your browser first, or set GRAFANA_SESSION", host, strings.Join(browsers, ", "))
 }
 
 // ---------- Grafana API types ----------
@@ -617,7 +616,7 @@ func orgsCmd() *cli.Command {
 		Name:  "orgs",
 		Usage: "list Grafana orgs you belong to (id, name)",
 		Action: func(ctx context.Context, cmd *cli.Command) error {
-			c, err := newClient()
+			c, err := newClient(ctx)
 			if err != nil {
 				return err
 			}
@@ -639,7 +638,7 @@ func lsCmd() *cli.Command {
 		Usage: "list dashboards across all orgs (org, uid, title)",
 		Flags: []cli.Flag{orgFlag()},
 		Action: func(ctx context.Context, cmd *cli.Command) error {
-			c, err := newClient()
+			c, err := newClient(ctx)
 			if err != nil {
 				return err
 			}
@@ -666,7 +665,7 @@ func panelsCmd() *cli.Command {
 		ArgsUsage: "<dashboard title or uid>",
 		Flags:     []cli.Flag{orgFlag(), &cli.StringSliceFlag{Name: "var", Usage: "override a template variable: name=value"}},
 		Action: func(ctx context.Context, cmd *cli.Command) error {
-			c, err := newClient()
+			c, err := newClient(ctx)
 			if err != nil {
 				return err
 			}
@@ -707,7 +706,7 @@ func logsCmd() *cli.Command {
 			&cli.StringSliceFlag{Name: "var", Usage: "override a template variable: name=value"},
 		),
 		Action: func(ctx context.Context, cmd *cli.Command) error {
-			c, err := newClient()
+			c, err := newClient(ctx)
 			if err != nil {
 				return err
 			}
@@ -767,7 +766,7 @@ func queryCmd() *cli.Command {
 			&cli.StringFlag{Name: "ds", Required: true, Usage: "datasource uid"},
 		),
 		Action: func(ctx context.Context, cmd *cli.Command) error {
-			c, err := newClient()
+			c, err := newClient(ctx)
 			if err != nil {
 				return err
 			}

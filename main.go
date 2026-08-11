@@ -2,7 +2,9 @@
 // piping into coding agents: by default it prints bare log lines only,
 // with metadata (matched dashboard, panel count, time range) on stderr.
 //
-// Auth is a Grafana session cookie: GRAFANA_URL + GRAFANA_SESSION env vars.
+// The instance URL comes from the GRAFANA_URL env var or the config file
+// (`glv set-url`). Auth is a Grafana session cookie, read from the browser's
+// cookie store or the GRAFANA_SESSION env var.
 // Dashboards may live in different Grafana organizations; glv searches all
 // orgs the user belongs to and targets one via the X-Grafana-Org-Id header,
 // so it never mutates the session's active org.
@@ -17,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -40,12 +43,94 @@ func main() {
 			},
 		},
 		Commands: []*cli.Command{
-			orgsCmd(), lsCmd(), panelsCmd(), logsCmd(), queryCmd(),
+			orgsCmd(), lsCmd(), panelsCmd(), logsCmd(), queryCmd(), setURLCmd(),
 		},
 	}
 	if err := root.Run(context.Background(), os.Args); err != nil {
 		fmt.Fprintln(os.Stderr, "glv:", err)
 		os.Exit(1)
+	}
+}
+
+// ---------- config file ----------
+
+// glvConfig is persisted as JSON at configPath(). It holds settings that
+// would otherwise require an env var on every invocation; env vars still
+// take precedence over it.
+type glvConfig struct {
+	URL string `json:"url"`
+}
+
+// configPath follows the XDG convention ($XDG_CONFIG_HOME, defaulting to
+// ~/.config) even on macOS — like gh and most terminal tools — rather than
+// ~/Library/Application Support, which is meant for GUI apps.
+func configPath() (string, error) {
+	dir := os.Getenv("XDG_CONFIG_HOME")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		dir = filepath.Join(home, ".config")
+	}
+	return filepath.Join(dir, "glv", "config.json"), nil
+}
+
+// loadConfig returns the zero config when no file exists.
+func loadConfig() (glvConfig, error) {
+	var cfg glvConfig
+	path, err := configPath()
+	if err != nil {
+		return cfg, err
+	}
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return cfg, nil
+	}
+	if err != nil {
+		return cfg, err
+	}
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		return cfg, fmt.Errorf("bad config file %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+func setURLCmd() *cli.Command {
+	return &cli.Command{
+		Name:      "set-url",
+		Usage:     "save the Grafana instance URL to the config file",
+		ArgsUsage: "<url>",
+		Action: func(ctx context.Context, cmd *cli.Command) error {
+			if cmd.NArg() != 1 {
+				return fmt.Errorf("usage: glv set-url https://grafana.example.com")
+			}
+			raw := strings.TrimRight(cmd.Args().First(), "/")
+			if u, err := url.Parse(raw); err != nil || u.Scheme == "" || u.Host == "" {
+				return fmt.Errorf("%q is not an absolute URL (want e.g. https://grafana.example.com)", raw)
+			}
+			path, err := configPath()
+			if err != nil {
+				return err
+			}
+			cfg, err := loadConfig()
+			if err != nil {
+				return err
+			}
+			cfg.URL = raw
+			b, err := json.MarshalIndent(cfg, "", "  ")
+			if err != nil {
+				return err
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(path, append(b, '\n'), 0o644); err != nil {
+				return err
+			}
+			fmt.Fprintf(os.Stderr, "saved Grafana URL %s to %s\n", raw, path)
+			return nil
+		},
 	}
 }
 
@@ -64,7 +149,14 @@ type client struct {
 func newClient(ctx context.Context, cmd *cli.Command) (*client, error) {
 	base := os.Getenv("GRAFANA_URL")
 	if base == "" {
-		return nil, fmt.Errorf("GRAFANA_URL must be set")
+		cfg, err := loadConfig()
+		if err != nil {
+			return nil, err
+		}
+		base = cfg.URL
+	}
+	if base == "" {
+		return nil, fmt.Errorf("no Grafana URL configured; run `glv set-url https://grafana.example.com` once, or set GRAFANA_URL")
 	}
 	base = strings.TrimRight(base, "/")
 	c := &client{base: base, session: os.Getenv("GRAFANA_SESSION"), hc: &http.Client{Timeout: 60 * time.Second}}

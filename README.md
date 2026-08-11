@@ -8,8 +8,12 @@ like timestamps is off by default.
 
 ```sh
 go build -o glv .
-export GRAFANA_URL=https://grafana.example.com
+glv set-url https://grafana.example.com
 ```
+
+The URL is stored in `$XDG_CONFIG_HOME/glv/config.json` (default
+`~/.config/glv/config.json`); the `GRAFANA_URL` env var overrides it when
+set.
 
 Auth is the `grafana_session` cookie, read straight from your browser's
 cookie store ([kooky](https://github.com/browserutils/kooky): Safari,
@@ -38,6 +42,7 @@ glv ls                        # dashboards across all orgs: org, uid, folder/tit
 glv panels <dash>             # logs panels of a dashboard: panel, datasource uid, query
 glv logs <dash>               # print logs from a dashboard's logs panels
 glv query --org 2 --ds UID 'LogQL'   # raw query against a datasource
+glv set-url <url>             # save the Grafana instance URL to the config file
 ```
 
 `<dash>` is a dashboard UID, exact title, or case-insensitive title substring;

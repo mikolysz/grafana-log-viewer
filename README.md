@@ -23,8 +23,9 @@ set.
 Auth is the `grafana_session` cookie, read straight from your browser's
 cookie store ([kooky](https://github.com/browserutils/kooky): Safari,
 Firefox, Chrome, Edge, …) — being logged in to Grafana in your browser is
-all it takes. Grafana rotates session tokens every ~10 minutes, so glv
-re-reads the store on every run rather than caching a value.
+all it takes. Grafana rotates session tokens frequently (every 10 minutes
+with Grafana's default `token_rotation_interval_minutes`), so glv re-reads
+the store on every run rather than caching a value.
 
 When several browsers hold a `grafana_session`, candidates are tried
 freshest first (Grafana refreshes the cookie's expiry at every rotation,
@@ -36,8 +37,8 @@ decrypting their cookie values reads an OS-keystore key that can pop a
 one-time Keychain/keyring prompt. Pass
 `--browser safari` (or `firefox`, `chrome`, `chromium`, `edge`, …; env
 `GLV_BROWSER`) to pin one store. Set `GRAFANA_SESSION` to a cookie value
-to bypass browser stores entirely — note it goes stale within ~20 minutes
-of active browsing due to token rotation.
+to bypass browser stores entirely — note token rotation makes a copied
+value go stale quickly while the browser keeps using the session.
 
 ## Usage
 
@@ -67,7 +68,15 @@ Useful `logs`/`query` flags:
 - `-t/--timestamps` prefix lines with UTC timestamps
 - `-l/--labels` prefix lines with stream labels
 - `--panel <substr>` pick one panel; `--var name=value` override a dashboard
-  template variable (saved dashboard values are used otherwise)
+  template variable (saved dashboard values are used otherwise; override text
+  is substituted verbatim, so it can be a regex)
+
+Template variables are interpolated the way Grafana's Loki datasource does
+it: multi-value selections are regex-escaped and joined with `|`, `$__all`
+becomes `.+`, and the `${var:regex}`, `${var:pipe}`, `${var:raw}` and
+`${var:csv}` formats are honored (other formats are an error rather than a
+silently wrong query). When a dashboard has several logs panels, stdout is
+still nothing but log lines — per-panel line counts go to stderr.
 
 An empty result is never a dead end: if the range has no lines but older
 ones exist, glv says so on stderr with the newest available timestamp.

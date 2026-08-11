@@ -26,9 +26,12 @@ type dsQuery struct {
 	From, To int64 // ms
 }
 
-// fakeState records every /api/ds/query the server received.
+// fakeState records every /api/ds/query the server received; the flags make
+// the fake serve extra dashboards for specific scenarios.
 type fakeState struct {
 	dsQueries []dsQuery
+	bulkOrg1  bool // org 1 lists 1001 dashboards, served in pages of 1000
+	dupUID    bool // both orgs list a dashboard with the same UID "dup"
 }
 
 // fakeGrafana serves the subset of the Grafana HTTP API glv uses, with the
@@ -55,14 +58,35 @@ func fakeGrafana(t *testing.T) (*httptest.Server, *fakeState) {
 		fmt.Fprint(w, `[{"orgId":1,"name":"Main Org."},{"orgId":2,"name":"Team Logs"}]`)
 	}))
 	mux.HandleFunc("/api/search", auth(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Grafana-Org-Id") != "2" {
-			fmt.Fprint(w, `[]`)
-			return
+		org := r.Header.Get("X-Grafana-Org-Id")
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		type hit struct {
+			UID         string `json:"uid"`
+			Title       string `json:"title"`
+			FolderTitle string `json:"folderTitle"`
 		}
-		fmt.Fprint(w, `[
-			{"uid":"logs-api","title":"API Logs","folderTitle":"Services"},
-			{"uid":"logs-worker","title":"Worker Logs","folderTitle":""}
-		]`)
+		var hits []hit
+		if org == "2" && page == 1 {
+			hits = append(hits,
+				hit{"logs-api", "API Logs", "Services"},
+				hit{"logs-worker", "Worker Logs", ""})
+			if state.dupUID {
+				hits = append(hits, hit{"dup", "Mirror Two", ""})
+			}
+		}
+		if org == "1" {
+			if state.dupUID && page == 1 {
+				hits = append(hits, hit{"dup", "Mirror One", ""})
+			}
+			if state.bulkOrg1 {
+				for i := (page - 1) * 1000; i < page*1000 && i < 1001; i++ {
+					hits = append(hits, hit{fmt.Sprintf("bulk-%04d", i), fmt.Sprintf("Bulk %04d", i), ""})
+				}
+			}
+		}
+		if err := json.NewEncoder(w).Encode(hits); err != nil {
+			t.Errorf("search response: %v", err)
+		}
 	}))
 	mux.HandleFunc("/api/dashboards/uid/logs-api", auth(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"dashboard":{
@@ -77,6 +101,18 @@ func fakeGrafana(t *testing.T) (*httptest.Server, *fakeState) {
 				{"type":"timeseries","title":"Request rate",
 				 "datasource":{"type":"prometheus","uid":"prom-main"},
 				 "targets":[{"expr":"rate(requests[5m])"}]}
+			]}}`)
+	}))
+	mux.HandleFunc("/api/dashboards/uid/logs-worker", auth(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"dashboard":{
+			"title":"Worker Logs",
+			"panels":[
+				{"type":"logs","title":"Worker A",
+				 "datasource":{"type":"loki","uid":"loki-main"},
+				 "targets":[{"expr":"{job=\"worker-a\"}"}]},
+				{"type":"logs","title":"Worker B",
+				 "datasource":{"type":"loki","uid":"loki-main"},
+				 "targets":[{"expr":"{job=\"worker-b\"}"}]}
 			]}}`)
 	}))
 	mux.HandleFunc("/api/ds/query", auth(func(w http.ResponseWriter, r *http.Request) {
@@ -370,42 +406,90 @@ func TestParseWhen(t *testing.T) {
 }
 
 func TestInterp(t *testing.T) {
-	vars := map[string]string{"app": "api", "env": "prod"}
+	vars := map[string]varValue{
+		"app":  {values: []string{"api"}},
+		"env":  {values: []string{"prod"}},
+		"apps": {values: []string{"web.1", "web.2"}, escape: true},
+	}
 	tests := []struct{ in, want string }{
 		{`{app="$app"}`, `{app="api"}`},
 		{`{app="${app}"}`, `{app="api"}`},
 		{`{app="${app:regex}"}`, `{app="api"}`},
 		{`{app="[[app]]"}`, `{app="api"}`},
 		{`{app="$app",env="$env"}`, `{app="api",env="prod"}`},
+		// Multi-value: the Loki default escapes with doubled backslashes
+		// (the value sits inside a quoted LogQL string).
+		{`{app=~"$apps"}`, `{app=~"web\\.1|web\\.2"}`},
+		{`{app=~"${apps:regex}"}`, `{app=~"(web\.1|web\.2)"}`},
+		{`{app=~"${apps:pipe}"}`, `{app=~"web.1|web.2"}`},
+		{`{app=~"${apps:csv}"}`, `{app=~"web.1,web.2"}`},
 		{`rate({app="$app"}[$__interval])`, `rate({app="api"}[$__interval])`}, // unknown vars stay
 		{`no refs`, `no refs`},
 	}
 	for _, tt := range tests {
-		if got := interp(tt.in, vars); got != tt.want {
+		got, err := interp(tt.in, vars)
+		if err != nil {
+			t.Errorf("interp(%q): %v", tt.in, err)
+			continue
+		}
+		if got != tt.want {
 			t.Errorf("interp(%q) = %q, want %q", tt.in, got, tt.want)
 		}
 	}
+
+	if _, err := interp(`{app="${apps:glob}"}`, vars); err == nil ||
+		!strings.Contains(err.Error(), "unsupported variable format") {
+		t.Errorf("glob format: got %v, want unsupported-format error", err)
+	}
 }
 
-func TestFormatVarValue(t *testing.T) {
+func TestFormatVar(t *testing.T) {
+	tests := []struct {
+		name   string
+		v      varValue
+		format string
+		want   string
+	}{
+		{"single as-is", varValue{values: []string{"api"}}, "", "api"},
+		{"all sentinel", varValue{values: []string{"$__all"}, escape: true}, "", ".+"},
+		{"multi escaped", varValue{values: []string{"a.b", `c\d`}, escape: true}, "", `a\\.b|c\\\\d`},
+		{"include-all single escaped", varValue{values: []string{"web.1"}, escape: true}, "", `web\\.1`},
+		{"regex single", varValue{values: []string{"web.1"}}, "regex", `web\.1`},
+		{"regex multi", varValue{values: []string{"a", "b"}}, "regex", "(a|b)"},
+		{"pipe", varValue{values: []string{"a.b", "c"}}, "pipe", "a.b|c"},
+		{"raw", varValue{values: []string{"a", "b"}}, "raw", "a,b"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := formatVar(tt.v, tt.format)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tt.want {
+				t.Errorf("formatVar(%v, %q) = %q, want %q", tt.v, tt.format, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestVarValues(t *testing.T) {
 	tests := []struct {
 		in   any
 		want string
 	}{
 		{"api", "api"},
-		{"$__all", ".+"},
-		{[]any{"api", "worker"}, "api|worker"},
-		{[]any{"$__all"}, ".+"},
+		{[]any{"api", "worker"}, "api worker"},
+		{float64(3), "3"},
 	}
 	for _, tt := range tests {
-		if got := formatVarValue(tt.in); got != tt.want {
-			t.Errorf("formatVarValue(%v) = %q, want %q", tt.in, got, tt.want)
+		if got := strings.Join(varValues(tt.in), " "); got != tt.want {
+			t.Errorf("varValues(%v) = %q, want %q", tt.in, got, tt.want)
 		}
 	}
 }
 
 func TestResolveDS(t *testing.T) {
-	vars := map[string]string{"ds": "loki-main"}
+	vars := map[string]varValue{"ds": {values: []string{"loki-main"}}}
 	tests := []struct {
 		name    string
 		in      any
@@ -481,6 +565,87 @@ func TestEmptyRangeHint(t *testing.T) {
 	want := "newest matching line is at 2023-11-14T22:13:21Z (try --until latest)"
 	if !strings.Contains(stderr, want) {
 		t.Errorf("stderr %q missing %q", stderr, want)
+	}
+}
+
+// TestMultiPanelStdout checks the stdout contract with several panels: bare
+// log lines only, with panel attribution on stderr.
+func TestMultiPanelStdout(t *testing.T) {
+	srv, _ := fakeGrafana(t)
+	out, stderr, err := runGLV(t, srv, "logs", "worker logs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Repeat("request handled\nrequest failed\n", 2)
+	if out != want {
+		t.Errorf("stdout = %q, want %q", out, want)
+	}
+	for _, panel := range []string{`panel "Worker A": 2 lines`, `panel "Worker B": 2 lines`} {
+		if !strings.Contains(stderr, panel) {
+			t.Errorf("stderr %q missing %q", stderr, panel)
+		}
+	}
+}
+
+// TestUIDAmbiguousAcrossOrgs: Grafana scopes dashboard-UID uniqueness to an
+// org, so a UID match across all orgs can be ambiguous and must error rather
+// than silently pick the first org.
+func TestUIDAmbiguousAcrossOrgs(t *testing.T) {
+	srv, state := fakeGrafana(t)
+	state.dupUID = true
+	_, _, err := runGLV(t, srv, "logs", "dup")
+	if err == nil || !strings.Contains(err.Error(), "matches 2 dashboards") {
+		t.Errorf("got %v, want ambiguity error", err)
+	}
+}
+
+// TestSearchPagination checks that dashboard listing fetches /api/search
+// pages until a short one, instead of stopping at the first 1000 hits.
+func TestSearchPagination(t *testing.T) {
+	srv, state := fakeGrafana(t)
+	state.bulkOrg1 = true
+	out, _, err := runGLV(t, srv, "ls", "--org", "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	if len(lines) != 1001 {
+		t.Fatalf("got %d dashboards, want 1001", len(lines))
+	}
+	if want := "1\tbulk-1000\tBulk 1000"; lines[1000] != want {
+		t.Errorf("last line %q, want %q", lines[1000], want)
+	}
+}
+
+// TestFrameEntriesNanoPrecision checks that the nanosecond tsNs field breaks
+// ties the millisecond time field can't: two lines in the same millisecond
+// keep their true order.
+func TestFrameEntriesNanoPrecision(t *testing.T) {
+	var f frame
+	err := json.Unmarshal([]byte(`{
+		"schema":{"fields":[
+			{"name":"Time","type":"time"},
+			{"name":"Line","type":"string"},
+			{"name":"tsNs","type":"string"}
+		]},
+		"data":{"values":[
+			[1700000000000,1700000000000],
+			["second\n","first\n"],
+			["1700000000000000002","1700000000000000001"]
+		]}
+	}`), &f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := frameEntries(f)
+	if len(entries) != 2 {
+		t.Fatalf("got %d entries", len(entries))
+	}
+	if !entries[0].ts.After(entries[1].ts) {
+		t.Errorf("tsNs not used: %v vs %v", entries[0].ts, entries[1].ts)
+	}
+	if entries[0].ts.UnixNano() != 1700000000000000002 {
+		t.Errorf("ts = %d ns, want full tsNs precision", entries[0].ts.UnixNano())
 	}
 }
 

@@ -232,6 +232,7 @@ func sessionCandidates(ctx context.Context, host, browser string) (func() (strin
 	}
 
 	checked := map[string]bool{}
+	storeErrs := map[string]string{}
 	tierIdx, found := 0, 0
 	var queue []string
 	return func() (string, error) {
@@ -240,9 +241,15 @@ func sessionCandidates(ctx context.Context, host, browser string) (func() (strin
 			for _, st := range tiers[tierIdx] {
 				checked[st.Browser()] = true
 				// kooky applies non-value filters before retrieving values,
-				// so only name-matching cookies get decrypted.
+				// so only name-matching cookies get decrypted. A failing
+				// store doesn't abort the search — another browser may still
+				// hold a working session — but its error is kept so an empty
+				// result can say why instead of just "no cookie".
 				for cookie, err := range st.TraverseCookies(kooky.Name("grafana_session"), kooky.Valid) {
 					if err != nil {
+						if _, seen := storeErrs[st.Browser()]; !seen {
+							storeErrs[st.Browser()] = err.Error()
+						}
 						continue
 					}
 					domain := strings.TrimPrefix(cookie.Domain, ".")
@@ -268,7 +275,19 @@ func sessionCandidates(ctx context.Context, host, browser string) (func() (strin
 				browsers = append(browsers, b)
 			}
 			sort.Strings(browsers)
-			return "", fmt.Errorf("no grafana_session cookie for %s (checked: %s); log in to Grafana in your browser first, or set GRAFANA_SESSION", host, strings.Join(browsers, ", "))
+			msg := fmt.Sprintf("no grafana_session cookie for %s (checked: %s); log in to Grafana in your browser first, or set GRAFANA_SESSION", host, strings.Join(browsers, ", "))
+			if len(storeErrs) > 0 {
+				failed := make([]string, 0, len(storeErrs))
+				for b := range storeErrs {
+					failed = append(failed, b)
+				}
+				sort.Strings(failed)
+				for i, b := range failed {
+					failed[i] = b + ": " + storeErrs[b]
+				}
+				msg += "\nsome cookie stores could not be read: " + strings.Join(failed, "; ")
+			}
+			return "", fmt.Errorf("%s", msg)
 		}
 		s := queue[0]
 		queue = queue[1:]

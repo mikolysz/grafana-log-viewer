@@ -225,14 +225,22 @@ func panelsCmd() *cli.Command {
 			vars := dashVars(d, overrides)
 			for _, p := range logsPanels(d.Panels) {
 				for _, t := range p.Targets {
-					expr, _ := t["expr"].(string)
 					ds := "-"
-					if dsm, err := resolveDS(targetDS(t, p), vars); err == nil && dsm != nil {
+					dsm, err := resolveDS(targetDS(t, p), vars)
+					if err != nil {
+						return fmt.Errorf("panel %q: %w", p.Title, err)
+					}
+					if dsm != nil {
 						if uid, ok := dsm["uid"].(string); ok {
 							ds = uid
 						}
 					}
-					fmt.Printf("%s\t%s\t%s\n", p.Title, ds, interp(expr, vars))
+					expr, _ := t["expr"].(string)
+					interpolated, err := interp(expr, vars)
+					if err != nil {
+						return fmt.Errorf("panel %q: %w", p.Title, err)
+					}
+					fmt.Printf("%s\t%s\t%s\n", p.Title, ds, interpolated)
 				}
 			}
 			return nil
@@ -291,8 +299,10 @@ func logsCmd() *cli.Command {
 				if entries, from, to, err = runRange(ctx, c, cmd, hit.orgID, queries); err != nil {
 					return fmt.Errorf("panel %q: %w", p.Title, err)
 				}
+				// stdout carries nothing but log lines — panel attribution,
+				// like all other metadata, goes to stderr.
 				if len(panels) > 1 {
-					fmt.Printf("# panel: %s\n", p.Title)
+					fmt.Fprintf(os.Stderr, "glv: panel %q: %d lines\n", p.Title, len(entries))
 				}
 				printEntries(entries, cmd.Bool("timestamps"), cmd.Bool("labels"))
 				total += len(entries)

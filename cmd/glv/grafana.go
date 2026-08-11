@@ -25,7 +25,6 @@ type dashHit struct {
 	Title       string `json:"title"`
 	FolderTitle string `json:"folderTitle"`
 	orgID       int64
-	orgName     string
 }
 
 type dashboard struct {
@@ -45,8 +44,10 @@ type panel struct {
 }
 
 type templateVar struct {
-	Name    string `json:"name"`
-	Current struct {
+	Name       string `json:"name"`
+	Multi      bool   `json:"multi"`
+	IncludeAll bool   `json:"includeAll"`
+	Current    struct {
 		Value any `json:"value"`
 	} `json:"current"`
 }
@@ -75,15 +76,22 @@ func searchDashboards(ctx context.Context, c *client, orgID int64) ([]dashHit, e
 	}
 	var all []dashHit
 	for _, o := range orgs {
-		var hits []dashHit
-		if err := c.do(ctx, "GET", o.OrgID, "/api/search?type=dash-db&limit=1000", nil, &hits); err != nil {
-			return nil, fmt.Errorf("org %d: %w", o.OrgID, err)
+		// /api/search caps each response at its limit parameter, so pages
+		// are fetched until a short one marks the end.
+		for page := 1; ; page++ {
+			var hits []dashHit
+			path := fmt.Sprintf("/api/search?type=dash-db&limit=1000&page=%d", page)
+			if err := c.do(ctx, "GET", o.OrgID, path, nil, &hits); err != nil {
+				return nil, fmt.Errorf("org %d: %w", o.OrgID, err)
+			}
+			for i := range hits {
+				hits[i].orgID = o.OrgID
+			}
+			all = append(all, hits...)
+			if len(hits) < 1000 {
+				break
+			}
 		}
-		for i := range hits {
-			hits[i].orgID = o.OrgID
-			hits[i].orgName = o.Name
-		}
-		all = append(all, hits...)
 	}
 	return all, nil
 }
@@ -97,20 +105,24 @@ func findDashboard(ctx context.Context, c *client, orgID int64, needle string) (
 		return dashHit{}, err
 	}
 	lower := strings.ToLower(needle)
-	var exact, substr []dashHit
+	// Grafana scopes UID uniqueness to an org, so even a UID match can be
+	// ambiguous when the same UID exists in several orgs.
+	var uid, exact, substr []dashHit
 	for _, h := range hits {
-		if h.UID == needle {
-			return h, nil
-		}
 		title := strings.ToLower(h.Title)
 		switch {
+		case h.UID == needle:
+			uid = append(uid, h)
 		case title == lower:
 			exact = append(exact, h)
 		case strings.Contains(title, lower):
 			substr = append(substr, h)
 		}
 	}
-	matches := exact
+	matches := uid
+	if len(matches) == 0 {
+		matches = exact
+	}
 	if len(matches) == 0 {
 		matches = substr
 	}
@@ -153,54 +165,123 @@ func logsPanels(panels []panel) []panel {
 
 // ---------- template variable interpolation ----------
 
-var varRefRe = regexp.MustCompile(`\$\{(\w+)(?::[^}]*)?\}|\$(\w+)|\[\[(\w+)\]\]`)
+var varRefRe = regexp.MustCompile(`\$\{(\w+)(?::([^}]*))?\}|\$(\w+)|\[\[(\w+)\]\]`)
+
+// varValue is a template variable's state as substitution needs it: the
+// selected value(s) plus whether Grafana's Loki datasource would regex-escape
+// them (it does for multi and include-all variables).
+type varValue struct {
+	values []string
+	escape bool
+}
 
 // dashVars builds the substitution map from the dashboard's saved variable
-// values, with CLI --var overrides applied on top. Multi-values are joined
-// with "|" and $__all becomes ".+" — Loki's regex-matcher conventions.
-func dashVars(d *dashboard, overrides map[string]string) map[string]string {
-	vars := map[string]string{}
+// values, with CLI --var overrides applied on top. Override text is
+// substituted verbatim — never escaped — so the CLI can inject literal
+// regexes on purpose.
+func dashVars(d *dashboard, overrides map[string]string) map[string]varValue {
+	vars := map[string]varValue{}
 	for _, v := range d.Templating.List {
-		vars[v.Name] = formatVarValue(v.Current.Value)
+		vars[v.Name] = varValue{values: varValues(v.Current.Value), escape: v.Multi || v.IncludeAll}
 	}
-	maps.Copy(vars, overrides)
+	for k, v := range overrides {
+		vars[k] = varValue{values: []string{v}}
+	}
 	return vars
 }
 
-func formatVarValue(v any) string {
+func varValues(v any) []string {
 	switch val := v.(type) {
 	case string:
-		if val == "$__all" {
-			return ".+"
-		}
-		return val
+		return []string{val}
 	case []any:
-		parts := make([]string, 0, len(val))
-		for _, item := range val {
-			s := fmt.Sprint(item)
-			if s == "$__all" {
-				return ".+"
-			}
-			parts = append(parts, s)
+		out := make([]string, len(val))
+		for i, item := range val {
+			out[i] = fmt.Sprint(item)
 		}
-		return strings.Join(parts, "|")
+		return out
 	default:
-		return fmt.Sprint(v)
+		return []string{fmt.Sprint(v)}
+	}
+}
+
+// lokiSpecialRegexEscape mirrors the escaping Grafana's Loki datasource
+// applies to multi-value variables (lokiSpecialRegexEscape in
+// grafana/grafana-loki-datasource): backslashes and regex metacharacters get
+// a doubled backslash, because the substituted value lands inside a quoted
+// LogQL string where `\\` parses back to a single `\`.
+var lokiSpecialChars = regexp.MustCompile(`[$^*{}\[\]+?.()|]`)
+
+func lokiSpecialRegexEscape(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\\\`)
+	return lokiSpecialChars.ReplaceAllString(s, `\\$0`)
+}
+
+// formatVar renders a variable's values for substitution. format is the
+// ${var:format} suffix; with none, Grafana delegates formatting to the
+// datasource and the Loki rule applies: multi/include-all values are
+// regex-escaped and joined with "|", anything else is substituted as-is.
+// The explicit formats follow Grafana's format registry; ones glv doesn't
+// implement are an error rather than a silently mangled query.
+func formatVar(v varValue, format string) (string, error) {
+	for _, val := range v.values {
+		if val == "$__all" {
+			// glv can't expand All to the option list the way Grafana's
+			// frontend does; a match-everything regex is what dashboards
+			// use it for.
+			return ".+", nil
+		}
+	}
+	switch format {
+	case "":
+		if !v.escape {
+			return strings.Join(v.values, "|"), nil
+		}
+		esc := make([]string, len(v.values))
+		for i, val := range v.values {
+			esc[i] = lokiSpecialRegexEscape(val)
+		}
+		return strings.Join(esc, "|"), nil
+	case "regex":
+		esc := make([]string, len(v.values))
+		for i, val := range v.values {
+			esc[i] = regexp.QuoteMeta(val)
+		}
+		if len(esc) == 1 {
+			return esc[0], nil
+		}
+		return "(" + strings.Join(esc, "|") + ")", nil
+	case "pipe":
+		return strings.Join(v.values, "|"), nil
+	case "raw", "csv":
+		return strings.Join(v.values, ","), nil
+	default:
+		return "", fmt.Errorf("unsupported variable format %q (glv supports regex, pipe, raw, csv)", format)
 	}
 }
 
 // interp replaces $var, ${var}, ${var:format} and [[var]] references that
 // have a known value; unknown references (e.g. $__interval, which Grafana's
 // datasource backend interpolates from intervalMs) are left untouched.
-func interp(s string, vars map[string]string) string {
-	return varRefRe.ReplaceAllStringFunc(s, func(m string) string {
+func interp(s string, vars map[string]varValue) (string, error) {
+	var firstErr error
+	out := varRefRe.ReplaceAllStringFunc(s, func(m string) string {
 		sub := varRefRe.FindStringSubmatch(m)
-		name := sub[1] + sub[2] + sub[3] // exactly one group is non-empty
-		if v, ok := vars[name]; ok {
-			return v
+		name := sub[1] + sub[3] + sub[4] // exactly one name group is non-empty
+		v, ok := vars[name]
+		if !ok {
+			return m
 		}
-		return m
+		formatted, err := formatVar(v, sub[2])
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			return m
+		}
+		return formatted
 	})
+	return out, firstErr
 }
 
 // ---------- querying ----------
@@ -227,13 +308,17 @@ func targetDS(t map[string]any, p panel) any {
 
 // resolveDS turns a panel/target datasource reference into the {uid, type}
 // object /api/ds/query expects, resolving datasource template variables.
-func resolveDS(raw any, vars map[string]string) (map[string]any, error) {
+func resolveDS(raw any, vars map[string]varValue) (map[string]any, error) {
 	switch v := raw.(type) {
 	case nil:
 		return nil, nil
 	case string:
 		if strings.HasPrefix(v, "$") {
-			if uid, ok := vars[strings.Trim(v, "${}")]; ok {
+			if vv, ok := vars[strings.Trim(v, "${}")]; ok {
+				uid, err := formatVar(vv, "")
+				if err != nil {
+					return nil, err
+				}
 				return map[string]any{"uid": uid}, nil
 			}
 		}
@@ -242,9 +327,13 @@ func resolveDS(raw any, vars map[string]string) (map[string]any, error) {
 		ds := maps.Clone(v)
 		if uid, ok := ds["uid"].(string); ok && strings.HasPrefix(uid, "$") {
 			name := strings.Trim(uid, "${}")
-			resolved, ok := vars[name]
+			vv, ok := vars[name]
 			if !ok {
 				return nil, fmt.Errorf("datasource variable $%s has no value", name)
+			}
+			resolved, err := formatVar(vv, "")
+			if err != nil {
+				return nil, err
 			}
 			ds["uid"] = resolved
 		}
@@ -258,7 +347,7 @@ func resolveDS(raw any, vars map[string]string) (map[string]any, error) {
 // targets of a logs panel. grep, when non-empty, is appended to each
 // expression as a server-side LogQL regex line filter (`|~`), so filtering
 // happens in Loki instead of on pulled-down lines.
-func panelQueries(p panel, vars map[string]string, limit int64, grep string) ([]map[string]any, error) {
+func panelQueries(p panel, vars map[string]varValue, limit int64, grep string) ([]map[string]any, error) {
 	var queries []map[string]any
 	for _, t := range p.Targets {
 		if hide, _ := t["hide"].(bool); hide {
@@ -273,7 +362,10 @@ func panelQueries(p panel, vars map[string]string, limit int64, grep string) ([]
 		}
 		q := maps.Clone(t)
 		if expr, ok := q["expr"].(string); ok {
-			e := interp(expr, vars)
+			e, err := interp(expr, vars)
+			if err != nil {
+				return nil, fmt.Errorf("panel %q: %w", p.Title, err)
+			}
 			if grep != "" {
 				e += " |~ " + strconv.Quote(grep)
 			}
@@ -353,13 +445,15 @@ type frame struct {
 // (e.g. metric frames) yield nothing. Loki stores log lines with their
 // trailing newline; it is stripped so printing doesn't double-space.
 func frameEntries(f frame) []entry {
-	timeIdx, lineIdx, labelsIdx := -1, -1, -1
+	timeIdx, lineIdx, labelsIdx, tsNsIdx := -1, -1, -1, -1
 	for i, fl := range f.Schema.Fields {
 		switch {
 		case fl.Type == "time" && timeIdx < 0:
 			timeIdx = i
 		case fl.Name == "labels" && labelsIdx < 0:
 			labelsIdx = i
+		case fl.Name == "tsNs" && fl.Type == "string":
+			tsNsIdx = i
 		case fl.Type == "string" && (lineIdx < 0 || fl.Name == "Line"):
 			lineIdx = i
 		}
@@ -370,8 +464,18 @@ func frameEntries(f frame) []entry {
 	times, lines := f.Data.Values[timeIdx], f.Data.Values[lineIdx]
 	out := make([]entry, len(times))
 	for r := range times {
+		// The time field is millisecond-truncated; Loki ships the full
+		// nanosecond timestamp in the string "tsNs" field, and without it
+		// lines within the same millisecond would sort nondeterministically.
+		ts := time.UnixMilli(int64(times[r].(float64))).UTC()
+		if tsNsIdx >= 0 {
+			ns, err := strconv.ParseInt(f.Data.Values[tsNsIdx][r].(string), 10, 64)
+			if err == nil {
+				ts = time.Unix(0, ns).UTC()
+			}
+		}
 		out[r] = entry{
-			ts:   time.UnixMilli(int64(times[r].(float64))).UTC(),
+			ts:   ts,
 			line: strings.TrimRight(lines[r].(string), "\n"),
 		}
 		if labelsIdx >= 0 {

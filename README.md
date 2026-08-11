@@ -12,7 +12,7 @@ like timestamps is off by default.
 ## Setup
 
 ```sh
-go build -o glv .
+go install github.com/mikolysz/grafana-log-viewer/cmd/glv@latest
 glv set-url https://grafana.example.com
 ```
 

@@ -32,6 +32,13 @@ func main() {
 	root := &cli.Command{
 		Name:  "glv",
 		Usage: "view logs behind Grafana dashboards (token-efficient, for piping to agents)",
+		Flags: []cli.Flag{
+			&cli.StringFlag{
+				Name:    "browser",
+				Usage:   "only read this browser's cookie store (safari, firefox, chrome, chromium, edge, ...)",
+				Sources: cli.EnvVars("GLV_BROWSER"),
+			},
+		},
 		Commands: []*cli.Command{
 			orgsCmd(), lsCmd(), panelsCmd(), logsCmd(), queryCmd(),
 		},
@@ -50,7 +57,7 @@ type client struct {
 	hc      *http.Client
 }
 
-func newClient(ctx context.Context) (*client, error) {
+func newClient(ctx context.Context, cmd *cli.Command) (*client, error) {
 	base := os.Getenv("GRAFANA_URL")
 	if base == "" {
 		return nil, fmt.Errorf("GRAFANA_URL must be set")
@@ -62,7 +69,7 @@ func newClient(ctx context.Context) (*client, error) {
 		if err != nil {
 			return nil, fmt.Errorf("bad GRAFANA_URL: %w", err)
 		}
-		if session, err = sessionFromBrowsers(ctx, u.Hostname()); err != nil {
+		if session, err = sessionFromBrowsers(ctx, u.Hostname(), cmd.String("browser")); err != nil {
 			return nil, err
 		}
 	}
@@ -120,49 +127,63 @@ func truncate(s string, n int) string {
 // ---------- browser cookie stores ----------
 
 // sessionFromBrowsers finds the grafana_session cookie for host in the
-// cookie store of whatever browser the user is logged in to Grafana with.
-// Stores whose values can be read without side effects (Safari, Firefox)
-// are tried before the Chromium family, whose cookie values are encrypted
-// with an OS-keystore key — reading it can pop a Keychain/keyring prompt.
-func sessionFromBrowsers(ctx context.Context, host string) (string, error) {
+// cookie stores of the installed browsers (or just the one named by
+// browser, if non-empty).
+//
+// When several browsers hold a cookie, the one with the latest expiry
+// wins. Grafana rewrites the cookie with max-age = login_maximum_lifetime
+// (30d default) at every token rotation (~10min while a Grafana tab is
+// open), so the latest expiry identifies the most recently used — and
+// therefore most likely still server-valid — session. Browser-expired
+// cookies are dropped outright (the kooky.Valid filter), which also rules
+// out sessions untouched for the whole login_maximum_lifetime window.
+func sessionFromBrowsers(ctx context.Context, host, browser string) (string, error) {
 	stores := kooky.FindAllCookieStores(ctx)
 	defer func() {
 		for _, st := range stores {
 			st.Close()
 		}
 	}()
-	prio := func(browser string) int {
-		switch browser {
-		case "safari":
-			return 0
-		case "firefox":
-			return 1
-		default:
-			return 2
+	if browser != "" {
+		var kept []kooky.CookieStore
+		for _, st := range stores {
+			if st.Browser() == browser {
+				kept = append(kept, st)
+			}
 		}
+		if len(kept) == 0 {
+			return "", fmt.Errorf("no %s cookie store found (--browser accepts e.g. safari, firefox, chrome, chromium, edge)", browser)
+		}
+		stores = kept
 	}
-	sort.SliceStable(stores, func(i, j int) bool { return prio(stores[i].Browser()) < prio(stores[j].Browser()) })
 	checked := map[string]bool{}
+	var best kooky.Cookie
 	for _, st := range stores {
 		checked[st.Browser()] = true
-		// kooky applies filters in order, so the cheap name match runs
-		// before Valid, a value filter that forces value decryption.
+		// kooky applies non-value filters before retrieving values, so only
+		// name-matching cookies are decrypted; for Chromium-family stores
+		// that decryption reads a key from the OS keystore, which may pop a
+		// one-time Keychain/keyring prompt.
 		for cookie, err := range st.TraverseCookies(kooky.Name("grafana_session"), kooky.Valid) {
 			if err != nil {
 				continue
 			}
 			domain := strings.TrimPrefix(cookie.Domain, ".")
-			if host == domain || strings.HasSuffix(host, "."+domain) {
-				return cookie.Value, nil
+			if (host == domain || strings.HasSuffix(host, "."+domain)) &&
+				(cookie.Expires.After(best.Expires) || best.Value == "") {
+				best = *cookie
 			}
 		}
 	}
-	browsers := make([]string, 0, len(checked))
-	for b := range checked {
-		browsers = append(browsers, b)
+	if best.Value == "" {
+		browsers := make([]string, 0, len(checked))
+		for b := range checked {
+			browsers = append(browsers, b)
+		}
+		sort.Strings(browsers)
+		return "", fmt.Errorf("no grafana_session cookie for %s (checked: %s); log in to Grafana in your browser first, or set GRAFANA_SESSION", host, strings.Join(browsers, ", "))
 	}
-	sort.Strings(browsers)
-	return "", fmt.Errorf("no grafana_session cookie for %s in any browser (checked: %s); log in to Grafana in your browser first, or set GRAFANA_SESSION", host, strings.Join(browsers, ", "))
+	return best.Value, nil
 }
 
 // ---------- Grafana API types ----------
@@ -616,7 +637,7 @@ func orgsCmd() *cli.Command {
 		Name:  "orgs",
 		Usage: "list Grafana orgs you belong to (id, name)",
 		Action: func(ctx context.Context, cmd *cli.Command) error {
-			c, err := newClient(ctx)
+			c, err := newClient(ctx, cmd)
 			if err != nil {
 				return err
 			}
@@ -638,7 +659,7 @@ func lsCmd() *cli.Command {
 		Usage: "list dashboards across all orgs (org, uid, title)",
 		Flags: []cli.Flag{orgFlag()},
 		Action: func(ctx context.Context, cmd *cli.Command) error {
-			c, err := newClient(ctx)
+			c, err := newClient(ctx, cmd)
 			if err != nil {
 				return err
 			}
@@ -665,7 +686,7 @@ func panelsCmd() *cli.Command {
 		ArgsUsage: "<dashboard title or uid>",
 		Flags:     []cli.Flag{orgFlag(), &cli.StringSliceFlag{Name: "var", Usage: "override a template variable: name=value"}},
 		Action: func(ctx context.Context, cmd *cli.Command) error {
-			c, err := newClient(ctx)
+			c, err := newClient(ctx, cmd)
 			if err != nil {
 				return err
 			}
@@ -706,7 +727,7 @@ func logsCmd() *cli.Command {
 			&cli.StringSliceFlag{Name: "var", Usage: "override a template variable: name=value"},
 		),
 		Action: func(ctx context.Context, cmd *cli.Command) error {
-			c, err := newClient(ctx)
+			c, err := newClient(ctx, cmd)
 			if err != nil {
 				return err
 			}
@@ -766,7 +787,7 @@ func queryCmd() *cli.Command {
 			&cli.StringFlag{Name: "ds", Required: true, Usage: "datasource uid"},
 		),
 		Action: func(ctx context.Context, cmd *cli.Command) error {
-			c, err := newClient(ctx)
+			c, err := newClient(ctx, cmd)
 			if err != nil {
 				return err
 			}

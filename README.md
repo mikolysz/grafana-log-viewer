@@ -17,15 +17,18 @@ Firefox, Chrome, Edge, …) — being logged in to Grafana in your browser is
 all it takes. Grafana rotates session tokens every ~10 minutes, so glv
 re-reads the store on every run rather than caching a value.
 
-When several browsers hold a `grafana_session`, the most recently used
-one wins: Grafana refreshes the cookie's expiry at every rotation, so the
-latest expiry marks the freshest session, and browser-expired cookies are
-skipped. Pass `--browser safari` (or `firefox`, `chrome`, `chromium`,
-`edge`, …; env `GLV_BROWSER`) to pin one store — also handy to avoid the
-one-time Keychain/keyring prompt that reading Chromium cookie-encryption
-keys can trigger. Set `GRAFANA_SESSION` to a cookie value to bypass
-browser stores entirely — note it goes stale within ~20 minutes of active
-browsing due to token rotation.
+When several browsers hold a `grafana_session`, candidates are tried
+freshest first (Grafana refreshes the cookie's expiry at every rotation,
+so the latest expiry marks the most recently used session); if Grafana
+rejects one with 401, the same request is retried with the next — no
+extra validation requests. Chromium-family stores (Chrome, Edge, Brave,
+…) are only opened when no other browser has a working session, because
+decrypting their cookie values reads an OS-keystore key that can pop a
+one-time Keychain/keyring prompt. Pass
+`--browser safari` (or `firefox`, `chrome`, `chromium`, `edge`, …; env
+`GLV_BROWSER`) to pin one store. Set `GRAFANA_SESSION` to a cookie value
+to bypass browser stores entirely — note it goes stale within ~20 minutes
+of active browsing due to token rotation.
 
 ## Usage
 

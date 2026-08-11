@@ -4,6 +4,11 @@ Prints the logs behind Grafana dashboards as bare lines, built for piping into
 coding agents: metadata goes to stderr, stdout is just log lines, and noise
 like timestamps is off by default.
 
+> **Caveat emptor:** this is vibe-coded slop — written entirely by an LLM
+> agent. It's verified to work against a real Grafana 13 instance with Loki
+> datasources and has an offline test suite, but no human has code-reviewed
+> it. Read it before you trust it.
+
 ## Setup
 
 ```sh
@@ -57,3 +62,8 @@ Useful `logs`/`query` flags:
 - `-l/--labels` prefix lines with stream labels
 - `--panel <substr>` pick one panel; `--var name=value` override a dashboard
   template variable (saved dashboard values are used otherwise)
+
+## Development
+
+`go test ./...` runs entirely offline against a fake Grafana server — no
+instance, cookies, or network needed.
